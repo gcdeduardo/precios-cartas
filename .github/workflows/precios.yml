@@ -1,0 +1,90 @@
+# Precios del día: cada madrugada junta los precios de Cardmarket y TCGplayer en
+# un archivo pequeño y lo publica en GitHub Pages, de donde lo descarga la app.
+name: Precios del día
+
+on:
+  schedule:
+    # 03:23 UTC: 04:23 en invierno y 05:23 en verano (hora peninsular). Cardmarket
+    # saca su guía hacia las 02:45 y tcgcsv copia TCGplayer la tarde anterior.
+    - cron: "23 3 * * *"
+  # Al subir un programa o un mapa nuevos, se publica en el momento.
+  push:
+    branches: [main]
+  # Botón «Run workflow» de la pestaña Actions.
+  workflow_dispatch:
+
+# Una publicación detrás de otra, nunca dos a la vez.
+concurrency:
+  group: precios
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.despliegue.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Traer lo que está publicado ahora
+        # El archivo anterior sigue publicado un día más: una app que leyó el
+        # version.json de antes encuentra todavía el archivo que nombra.
+        env:
+          BASE: ${{ steps.pages.outputs.base_url }}
+        run: |
+          mkdir -p precios/publicar
+          cd precios/publicar
+          if curl -fsSL --retry 3 -o version.json "$BASE/version.json"; then
+            archivo=$(python3 -c 'import json; print(json.load(open("version.json"))["archivo"])' 2>/dev/null || true)
+            if [[ "$archivo" =~ ^precios-[0-9]{8}-[0-9]{4}\.json\.gz$ ]]; then
+              curl -fsSL --retry 3 -o "$archivo" "$BASE/$archivo" || rm -f "$archivo"
+            fi
+          else
+            rm -f version.json
+            echo "Todavía no hay nada publicado."
+          fi
+          ls -l
+
+      - name: Generar los precios de hoy
+        run: python3 precios_diarios.py generar
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: precios/publicar
+
+      - id: despliegue
+        uses: actions/deploy-pages@v5
+
+  # GitHub apaga las tareas programadas de un repositorio público tras 60 días
+  # sin cambios. Un cambio vacío cuando pasa un mes lo evita.
+  mantener:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cambio vacío si el último tiene más de 30 días
+        run: |
+          dias=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "El último cambio es de hace $dias días."
+          if [ "$dias" -ge 30 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Mantener activa la tarea diaria"
+            git push
+          fi
