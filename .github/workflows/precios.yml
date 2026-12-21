@@ -30,7 +30,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.despliegue.outputs.page_url }}
+      url: ${{ steps.despliegue.outputs.page_url || steps.reintento.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -65,7 +65,19 @@ jobs:
         with:
           path: precios/publicar
 
+      # A veces GitHub falla al publicar aunque el paquete esté subido (el 17/12:
+      # «No artifacts named "github-pages"»). Se espera un minuto y se reintenta
+      # una vez; si vuelve a fallar, la tarea falla y llega el correo de siempre.
       - id: despliegue
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      - name: Esperar antes de reintentar
+        if: steps.despliegue.outcome == 'failure'
+        run: sleep 60
+
+      - id: reintento
+        if: steps.despliegue.outcome == 'failure'
         uses: actions/deploy-pages@v5
 
   # GitHub apaga las tareas programadas de un repositorio público tras 60 días
