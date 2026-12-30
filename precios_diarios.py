@@ -29,6 +29,7 @@ Fuentes:
 """
 import gzip
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -42,6 +43,7 @@ CACHE = RAIZ / "cache"
 CATALOGO = RAIZ.parent / "app" / "assets" / "catalogo" / "cartas.db"
 DIR = RAIZ / "precios"
 MAPA = DIR / "mapa_tiendas.json.gz"
+CORRECCIONES = RAIZ / "productos_corregidos.json"
 PUBLICAR = DIR / "publicar"
 GUARDAR_DIAS = 3  # archivos de precios que se quedan en «publicar»
 
@@ -120,38 +122,63 @@ def bloques_precio(d):
 
 # ---------- mapa: producto de cada tienda para cada carta ----------
 
+def fichas():
+    """(uid, ficha) de todas las cartas bajadas de TCGdex."""
+    for lang, region in (("en", "int"), ("ja", "jp")):
+        for archivo in sorted((CACHE / lang / "card").glob("*.json")):
+            d = json.loads(archivo.read_text(encoding="utf-8"))
+            if d:
+                yield f"{region}:{d['id']}", d
+
+
+def productos(d):
+    """Productos de Cardmarket y de TCGplayer de una ficha, tal como los da TCGdex."""
+    ids_cm, ids_tp = [], []
+    for b in bloques_precio(d):
+        i = (b.get("cardmarket") or {}).get("idProduct")
+        if i and i not in ids_cm:
+            ids_cm.append(i)
+        for v in (b.get("tcgplayer") or {}).values():
+            p = v.get("productId") if isinstance(v, dict) else None
+            if p and p not in ids_tp:
+                ids_tp.append(p)
+    return ids_cm, ids_tp
+
+
+def leer_correcciones():
+    """Los productos que TCGdex da mal, corregidos por corregir_productos.py."""
+    if not CORRECCIONES.exists():
+        return {"cm": {}, "tp": {}}
+    return json.loads(CORRECCIONES.read_text(encoding="utf-8"))
+
+
 def crear_mapa(catalogo=CATALOGO, destino=MAPA):
     con = sqlite3.connect(f"file:{catalogo}?mode=ro", uri=True)
     uids = {r[0] for r in con.execute("SELECT uid FROM impresiones")}
     generado = con.execute("SELECT valor FROM meta WHERE clave = 'generado'").fetchone()
     con.close()
+    corr = leer_correcciones()
     cm, tp = {}, {}
-    for lang, region in (("en", "int"), ("ja", "jp")):
-        for archivo in sorted((CACHE / lang / "card").glob("*.json")):
-            d = json.loads(archivo.read_text(encoding="utf-8"))
-            if not d:
-                continue
-            uid = f"{region}:{d['id']}"
-            if uid not in uids:
-                continue
-            ids_cm, ids_tp = [], []
-            for b in bloques_precio(d):
-                i = (b.get("cardmarket") or {}).get("idProduct")
-                if i and i not in ids_cm:
-                    ids_cm.append(i)
-                for v in (b.get("tcgplayer") or {}).values():
-                    p = v.get("productId") if isinstance(v, dict) else None
-                    if p and p not in ids_tp:
-                        ids_tp.append(p)
-            if ids_cm:
-                cm[uid] = ids_cm
-            if ids_tp:
-                tp[uid] = ids_tp
+    quitar = []
+    for uid, d in fichas():
+        if uid not in uids:
+            continue
+        de_cm, de_tp = productos(d)
+        ids_cm, ids_tp = corr["cm"].get(uid, de_cm), corr["tp"].get(uid, de_tp)
+        if ids_cm:
+            cm[uid] = ids_cm
+        elif de_cm:
+            quitar.append(uid)
+        if ids_tp:
+            tp[uid] = ids_tp
     bytes_ = escribir_gz(destino, {
         "formato": FORMATO,
         "catalogo": generado[0] if generado else None,
         "cm": cm,
         "tp": tp,
+        # Las que tenían el producto de otra y no se sabe el suyo: se publican
+        # vacías para que las apps borren el precio equivocado que ya tengan.
+        "quitar": quitar,
     })
     print(f"Mapa: {len(cm)} cartas con producto de Cardmarket, {len(tp)} con producto de TCGplayer "
           f"({bytes_ / 1024:.0f} KB) → {destino}")
@@ -214,6 +241,8 @@ def juntar(mapa, guia, filas_tp):
             brillante = brillante or valores_cm(e, "-holo")
         if normal or brillante:
             cm[uid] = (normal or [None] * 6) + (brillante or [None] * 6)
+    for uid in mapa.get("quitar", ()):
+        cm[uid] = [None] * 12
     tp = {}
     for uid, ids in mapa["tp"].items():
         variantes = {}
@@ -235,8 +264,9 @@ def generar(destino=PUBLICAR):
     cm, tp = juntar(mapa, guia, filas_tp)
 
     # Si de repente casi nada cruza, algo ha cambiado en la fuente: mejor no publicar.
-    if len(cm) < 0.5 * len(mapa["cm"]):
-        raise RuntimeError(f"Solo {len(cm)} de {len(mapa['cm'])} cartas tienen precio de Cardmarket hoy.")
+    con_precio = len(cm) - len(mapa.get("quitar", ()))
+    if con_precio < 0.5 * len(mapa["cm"]):
+        raise RuntimeError(f"Solo {con_precio} de {len(mapa['cm'])} cartas tienen precio de Cardmarket hoy.")
 
     ahora = datetime.now(timezone.utc)
     utc = lambda d: d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -264,14 +294,19 @@ def generar(destino=PUBLICAR):
         "fecha": datos["fecha"],
         "archivo": nombre,
         "bytes": bytes_,
-        "cartas_cardmarket": len(cm),
+        "cartas_cardmarket": con_precio,
         "cartas_tcgplayer": len(tp),
         "fuentes": fuentes,
     }
+    # Mudanza (MEJORAS.md 2.10): con PRECIOS_MUDANZA=https://nuevo.sitio/ las
+    # apps prueban allí y, si hay un version.json bueno, se quedan con él.
+    mudanza = os.environ.get("PRECIOS_MUDANZA", "").strip()
+    if mudanza.startswith("https://"):
+        version["mudanza"] = mudanza
     (destino / "version.json").write_text(json.dumps(version, ensure_ascii=False, indent=1), encoding="utf-8")
     for viejo in sorted(destino.glob("precios-*.json.gz"))[:-GUARDAR_DIAS]:
         viejo.unlink()
-    print(f"Listo: {len(cm)} cartas con precio de Cardmarket y {len(tp)} con TCGplayer, "
+    print(f"Listo: {con_precio} cartas con precio de Cardmarket y {len(tp)} con TCGplayer, "
           f"{bytes_ / 1024:.0f} KB → {destino / nombre}")
     return destino / nombre
 
